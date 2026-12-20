@@ -1,0 +1,12 @@
+# Qué archivos puede ver Docker al construir la imagen ("contexto de build").
+#
+# Lista de permitidos: se excluye todo y se habilita solo lo necesario.
+# Así, un archivo nuevo (un .env, una base, un secreto) nunca entra por accidente:
+# para que entre hay que agregarlo acá a propósito.
+*
+!requirements.txt
+!monitor_dolar/
+!crontab
+
+# Dentro de lo permitido, igual dejamos afuera la caché de Python.
+**/__pycache__

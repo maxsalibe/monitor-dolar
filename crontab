@@ -1,0 +1,10 @@
+# Programación del pipeline, leída por supercronic dentro del contenedor.
+# Los horarios se interpretan en la zona del contenedor: America/Argentina/Buenos_Aires.
+#
+# ┌───────── minuto        (0)     en punto
+# │ ┌─────── hora          (10-18) de 10 a 18 hs, inclusive
+# │ │ ┌───── día del mes   (*)     todos
+# │ │ │ ┌─── mes           (*)     todos
+# │ │ │ │ ┌─ día de semana (1-5)   lunes a viernes
+# │ │ │ │ │
+  0 10-18 * * 1-5 python -m monitor_dolar
