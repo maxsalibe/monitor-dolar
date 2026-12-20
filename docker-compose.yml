@@ -1,0 +1,33 @@
+# Levanta el pipeline con su programación (crontab) y guarda los datos fuera del contenedor.
+#
+#   docker compose up -d --build    construir la imagen y arrancar en segundo plano
+#   docker compose logs -f          ver el log en vivo (Ctrl+C deja de mirar)
+#   docker compose down             detener y borrar el contenedor (los datos quedan)
+#
+# Para forzar una ejecución ahora, sin esperar al cron:
+#   docker compose exec monitor-dolar python -m monitor_dolar
+
+services:
+  monitor-dolar:
+    build: .
+    image: monitor-dolar
+    container_name: monitor-dolar
+
+    # La configuración sale del .env (no está dentro de la imagen).
+    env_file: .env
+
+    # Volúmenes: carpetas de esta PC montadas dentro del contenedor.
+    # La base y el log se escriben acá, así sobreviven si el contenedor se borra
+    # o se reconstruye la imagen, y se pueden abrir directamente desde la PC.
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
+    # Si Docker o el servidor se reinician, el contenedor vuelve a arrancar solo.
+    # Solo queda detenido si lo detenemos nosotros (docker compose stop/down).
+    restart: unless-stopped
+
+    # Al detenerlo, tiempo que Docker espera antes de forzar el cierre.
+    # El valor por defecto (10 s) puede cortar una ejecución que está reintentando;
+    # con 1 minuto, supercronic llega a esperar que termine.
+    stop_grace_period: 1m
