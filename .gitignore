@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- monitor-dolar ---
+# Base de datos y logs generados (se conservan las carpetas con .gitkeep)
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Configuración personal del editor
+.vscode/
