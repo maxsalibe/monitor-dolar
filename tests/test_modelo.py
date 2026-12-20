@@ -41,8 +41,10 @@ def test_acepta_compra_o_venta_ausente_pero_no_ambas():
         crear(compra=None, venta=None)
 
 
-def test_acepta_precios_enteros():
-    assert crear(compra=1400).compra == 1400
+def test_acepta_precios_enteros_y_los_guarda_como_float():
+    cotizacion = crear(compra=1400)
+    assert cotizacion.compra == 1400.0
+    assert isinstance(cotizacion.compra, float)
 
 
 @pytest.mark.parametrize("precio", [0, -5.0, float("nan"), float("inf")])

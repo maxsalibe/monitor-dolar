@@ -12,6 +12,14 @@ from dataclasses import dataclass
 from datetime import datetime
 
 
+class ErrorDeFuente(Exception):
+    """Una fuente no pudo entregar cotizaciones: falló la red o la respuesta no sirve.
+
+    Todas las fuentes lanzan este mismo error, así quien las orquesta puede atraparlo
+    sin saber de qué API se trata ni qué librería HTTP se usa por debajo.
+    """
+
+
 @dataclass(frozen=True)
 class Cotizacion:
     """Una cotización de un tipo de dólar, según una fuente, en un momento dado.
@@ -42,6 +50,11 @@ class Cotizacion:
 
         _validar_precio("compra", self.compra)
         _validar_precio("venta", self.venta)
+        # Las APIs mandan a veces 1600 (int) y a veces 1655.5 (float): unificamos en float.
+        for campo in ("compra", "venta"):
+            valor = getattr(self, campo)
+            if valor is not None:
+                object.__setattr__(self, campo, float(valor))
         if self.compra is None and self.venta is None:
             raise ValueError(f"La cotización {self.fuente}/{self.tipo} no tiene ni compra ni venta")
 
