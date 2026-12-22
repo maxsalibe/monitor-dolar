@@ -1,129 +1,149 @@
 # monitor-dolar
 
-Pipeline en Python que consulta las cotizaciones del dólar en Argentina (oficial, blue, MEP, CCL y otras), las guarda en SQLite y corre solo, programado con Docker y cron.
+**English** | [Español](README.es.md)
 
-Está pensado como un pipeline de datos chico pero completo: configuración externa, reintentos ante fallas, registro de errores, validación de datos, tests y despliegue en contenedor.
+A Python pipeline that fetches US dollar exchange rates in Argentina, stores them in SQLite, and runs on a schedule with Docker and cron.
 
-## Qué hace
+It is meant to be a small but complete data pipeline: external configuration, retries on failure, error logging, data validation, tests, and containerized deployment.
 
-1. Consulta la API pública de [DolarApi](https://dolarapi.com/v1/dolares).
-2. Valida cada cotización y la convierte a un formato común, independiente de la fuente.
-3. Guarda una fila por **fecha de consulta, tipo de dólar y fuente** en SQLite.
-4. Registra todo en un log que rota por tamaño. Si algo falla, reintenta; si igual no se puede, lo deja registrado y termina con un código de error.
-5. En Docker, se ejecuta de lunes a viernes, cada hora de 10 a 18 (hora argentina).
+> The code, comments, and log messages are in Spanish. This README explains the Spanish names you need to follow along.
+
+## Why several dollar rates?
+
+Argentina has several exchange rates for the US dollar at the same time. The gap between them is a closely watched economic indicator. This project tracks the following:
+
+| Name in the data | What it is |
+|---|---|
+| `oficial` | Official retail rate, offered by banks |
+| `mayorista` | Wholesale rate, used between banks and for foreign trade |
+| `blue` | Informal (parallel) market rate |
+| `bolsa` | MEP rate, implied by buying and selling securities locally |
+| `contadoconliqui` | CCL rate, similar to MEP but settling the dollars abroad |
+| `cripto` | Rate implied by crypto trading |
+| `tarjeta` | Rate applied to card purchases in foreign currency |
+
+## What it does
+
+1. Queries the public [DolarApi](https://dolarapi.com/v1/dolares) API.
+2. Validates each rate and converts it to a common format that doesn't depend on the source.
+3. Stores one row per **query time, dollar type, and source** in SQLite.
+4. Logs everything to a file that rotates by size. If a request fails, it retries; if it still fails, it logs the error and exits with an error code.
+5. In Docker, it runs Monday to Friday, every hour from 10:00 to 18:00 (Argentina time).
 
 ```mermaid
 flowchart LR
-    cron["supercronic<br/>lun-vie, 10 a 18 hs"] --> main["__main__.py<br/>orquesta"]
+    cron["supercronic<br/>Mon-Fri, 10:00-18:00"] --> main["__main__.py<br/>orchestrates"]
     main --> fuente["fuentes/dolarapi.py"]
-    fuente -- "GET con timeout<br/>y reintentos" --> api[("DolarApi")]
+    fuente -- "GET with timeout<br/>and retries" --> api[("DolarApi")]
     fuente -- "list[Cotizacion]" --> main
     main --> db["db.py"] --> sqlite[("SQLite<br/>data/cotizaciones.db")]
-    main -. "info y errores" .-> log["logs/monitor_dolar.log"]
+    main -. "info and errors" .-> log["logs/monitor_dolar.log"]
 ```
 
-## Estructura
+## Project structure
 
 ```
 monitor-dolar/
 ├── monitor_dolar/
-│   ├── __main__.py        # punto de entrada: python -m monitor_dolar
-│   ├── config.py          # lee y valida la configuración (.env)
-│   ├── logging_setup.py   # log a consola y a archivo rotativo
-│   ├── http_client.py     # sesión HTTP con timeout y reintentos
-│   ├── db.py              # esquema e inserción en SQLite
-│   └── fuentes/
-│       ├── modelo.py      # Cotizacion: el formato común de todas las fuentes
+│   ├── __main__.py        # entry point: python -m monitor_dolar
+│   ├── config.py          # reads and validates the configuration (.env)
+│   ├── logging_setup.py   # logs to the console and to a rotating file
+│   ├── http_client.py     # HTTP session with timeout and retries
+│   ├── db.py              # SQLite schema and inserts
+│   └── fuentes/           # "sources"
+│       ├── modelo.py      # Cotizacion ("rate"): the common format for all sources
 │       └── dolarapi.py    # DolarApi → Cotizacion
-├── tests/                 # pytest, sin depender de la red
+├── tests/                 # pytest, no network access needed
 ├── Dockerfile
 ├── docker-compose.yml
-├── crontab                # programación que usa supercronic
-├── .env.example           # plantilla de configuración
-├── requirements.txt       # dependencias de ejecución
+├── crontab                # schedule used by supercronic
+├── .env.example           # configuration template
+├── requirements.txt       # runtime dependencies
 └── requirements-dev.txt   # + pytest
 ```
 
-## Cómo correrlo
+## How to run it
 
-### Con Docker (recomendado)
+### With Docker (recommended)
 
-Requiere Docker con Compose.
+Requires Docker with Compose.
 
 ```bash
+git clone https://github.com/maxsalibe/monitor-dolar.git
+cd monitor-dolar
 cp .env.example .env
 docker compose up -d --build
 ```
 
-El contenedor queda corriendo y ejecuta el pipeline según el [`crontab`](crontab). La base y el log se guardan en las carpetas `data/` y `logs/` del proyecto, así que sobreviven aunque el contenedor se borre.
+The container keeps running and executes the pipeline on the schedule in [`crontab`](crontab). The database and the log are stored in the project's `data/` and `logs/` folders, so they survive even if the container is removed.
 
 ```bash
-docker compose logs -f                                       # ver el log en vivo
-docker compose exec monitor-dolar python -m monitor_dolar    # forzar una ejecución ahora
-docker compose down                                          # detener (los datos quedan)
+docker compose logs -f                                       # follow the log
+docker compose exec monitor-dolar python -m monitor_dolar    # run it now
+docker compose down                                          # stop (data is kept)
 ```
 
-> En un servidor Linux, las carpetas `data/` y `logs/` deben permitir escritura al usuario con UID 1000, que es el que usa el contenedor: `sudo chown -R 1000:1000 data logs`.
+> On a Linux server, `data/` and `logs/` must be writable by the user with UID 1000, which is the one the container uses: `sudo chown -R 1000:1000 data logs`.
 
-### Con Python
+### With Python
 
-Requiere Python 3.11 o superior.
+Requires Python 3.11 or later.
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate          # en Windows (PowerShell): .venv\Scripts\Activate.ps1
+source .venv/bin/activate          # on Windows (PowerShell): .venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt
 cp .env.example .env
 python -m monitor_dolar
 ```
 
-Para programarlo sin Docker alcanza con el cron del sistema o el Programador de tareas de Windows: el programa no depende de Docker.
+The program doesn't depend on Docker: to schedule it without Docker, use the system's cron or Windows Task Scheduler.
 
-### Códigos de salida
+### Exit codes
 
-| Código | Significado |
+| Code | Meaning |
 |---|---|
-| `0` | Todo bien |
-| `1` | Falló alguna fuente, o hubo un error inesperado (queda en el log con su traceback) |
-| `2` | Configuración inválida; no se llegó a consultar nada |
+| `0` | Success |
+| `1` | A source failed, or there was an unexpected error (logged with its traceback) |
+| `2` | Invalid configuration; nothing was queried |
 
-## Configuración
+## Configuration
 
-Se configura con variables de entorno o con un archivo `.env` (ver [`.env.example`](.env.example)). Si una variable existe en los dos lugares, gana la variable de entorno: así Docker o cron pueden cambiar un valor sin editar el archivo.
+Settings come from environment variables or from a `.env` file (see [`.env.example`](.env.example)). If a variable is set in both places, the environment variable wins, so Docker or cron can override a value without editing the file.
 
-| Variable | Por defecto | Descripción |
+| Variable | Default | Description |
 |---|---|---|
-| `DB_PATH` | `data/cotizaciones.db` | Ruta de la base. Las rutas relativas se resuelven desde la raíz del proyecto. |
-| `DOLARAPI_BASE_URL` | `https://dolarapi.com/v1` | URL base de DolarApi. |
-| `HTTP_TIMEOUT` | `10` | Segundos máximos de espera por request. |
-| `HTTP_MAX_RETRIES` | `3` | Reintentos ante errores de red, 429 y 5xx. |
-| `HTTP_BACKOFF_FACTOR` | `1` | Factor de espera entre reintentos (0 s, 2 s, 4 s…). Respeta `Retry-After`. |
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` o `CRITICAL`. |
-| `LOG_PATH` | `logs/monitor_dolar.log` | Archivo de log. Rota al llegar a 1 MB y conserva 5 anteriores. |
+| `DB_PATH` | `data/cotizaciones.db` | Database path. Relative paths are resolved from the project root. |
+| `DOLARAPI_BASE_URL` | `https://dolarapi.com/v1` | DolarApi base URL. |
+| `HTTP_TIMEOUT` | `10` | Maximum seconds to wait per request. |
+| `HTTP_MAX_RETRIES` | `3` | Retries on network errors, 429, and 5xx. |
+| `HTTP_BACKOFF_FACTOR` | `1` | Backoff factor between retries (0 s, 2 s, 4 s…). `Retry-After` is honored. |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
+| `LOG_PATH` | `logs/monitor_dolar.log` | Log file. Rotates at 1 MB and keeps the 5 previous files. |
 
-Si un valor es inválido, el programa no arranca y el mensaje indica qué variable corregir.
+If a value is invalid, the program doesn't start, and the message says which variable to fix.
 
-## Datos
+## Data
 
-Una sola tabla, `cotizaciones`:
+A single table, `cotizaciones` ("rates"):
 
-| Columna | Tipo | Descripción |
+| Column | Type | Description |
 |---|---|---|
-| `id` | INTEGER | Clave autoincremental |
-| `fecha_consulta` | TEXT | Cuándo se consultó (ISO 8601, UTC) |
-| `fuente` | TEXT | De dónde vino el dato: `dolarapi` |
-| `tipo` | TEXT | `oficial`, `blue`, `bolsa` (MEP), `contadoconliqui` (CCL), `mayorista`, `cripto`, `tarjeta` |
-| `compra` | REAL | Precio de compra; `NULL` si la fuente no lo informa |
-| `venta` | REAL | Precio de venta; `NULL` si la fuente no lo informa |
-| `fecha_actualizacion` | TEXT | Cuándo actualizó el valor la fuente (ISO 8601, UTC) |
+| `id` | INTEGER | Auto-assigned key |
+| `fecha_consulta` | TEXT | When the rate was queried (ISO 8601, UTC) |
+| `fuente` | TEXT | Source of the data: `dolarapi` |
+| `tipo` | TEXT | Dollar type (see the [table above](#why-several-dollar-rates)) |
+| `compra` | REAL | Buy price in pesos; `NULL` if the source doesn't report it |
+| `venta` | REAL | Sell price in pesos; `NULL` if the source doesn't report it |
+| `fecha_actualizacion` | TEXT | When the source last updated the rate (ISO 8601, UTC) |
 
-`UNIQUE (fecha_consulta, tipo, fuente)` evita duplicados si una ejecución se repite. Un `CHECK` exige que haya compra o venta.
+`UNIQUE (fecha_consulta, tipo, fuente)` prevents duplicates if a run is repeated. A `CHECK` requires at least one of the two prices.
 
-Cada ejecución registra el valor de todos los tipos en ese momento, aunque no hayan cambiado. Para quedarse solo con los cambios reales, se puede filtrar por `fecha_actualizacion`.
+Each run records every rate at that moment, even if it hasn't changed. To keep only actual changes, filter by `fecha_actualizacion`.
 
-### Consultas de ejemplo
+### Sample queries
 
-Última cotización de cada tipo:
+Latest rate of each type:
 
 ```sql
 SELECT tipo, compra, venta, fecha_actualizacion
@@ -132,7 +152,7 @@ WHERE fecha_consulta = (SELECT MAX(fecha_consulta) FROM cotizaciones)
 ORDER BY venta;
 ```
 
-Brecha entre el blue y el oficial en cada consulta:
+Gap between the blue and official rates at each query time (`brecha_pct`, in percent):
 
 ```sql
 SELECT blue.fecha_consulta,
@@ -154,45 +174,45 @@ ORDER BY blue.fecha_consulta DESC;
 python -m pytest
 ```
 
-Los tests no dependen de la red ni de la base o el `.env` reales:
+The tests don't depend on the network or on the real database or `.env`:
 
-- **Cliente HTTP:** se prueba contra un servidor HTTP local levantado en el propio test, para verificar que los reintentos ocurren de verdad (los hace urllib3, por debajo de `requests`, así que un mock de `requests` los saltearía).
-- **DolarApi:** usa un extracto de una respuesta real, más elementos rotos de distintas formas.
-- **SQLite y punto de entrada:** usan bases y logs temporales, y fuentes falsas.
+- **HTTP client:** tested against a local HTTP server started by the test itself, to verify that retries really happen. urllib3 performs them underneath `requests`, so mocking `requests` would skip them.
+- **DolarApi:** uses an excerpt of a real response, plus items broken in different ways.
+- **SQLite and entry point:** use temporary databases and logs, and fake sources.
 
-## Decisiones de diseño
+## Design decisions
 
-- **Formato común para todas las fuentes.** Cada fuente traduce su API a objetos `Cotizacion`; la base y el orquestador solo conocen ese formato. Sumar una fuente es agregar un archivo en `fuentes/` y una línea en `FUENTES` (`__main__.py`).
-- **Los datos se validan al entrar.** `Cotizacion` rechaza precios no positivos y fechas sin zona horaria. Un elemento inválido se descarta y se registra, sin frenar al resto; si no queda ninguno válido, la fuente falla.
-- **Una fuente caída no frena a las demás.** Su error se registra y el programa sigue; el código de salida avisa que algo falló.
-- **Reintentos solo donde sirven.** Errores de red, 429 y 5xx, con backoff exponencial y respetando `Retry-After`. Un 404 o un 400 no se reintentan. Siempre con timeout.
-- **Fechas en UTC y en texto ISO.** SQLite no tiene tipo fecha; con un formato fijo, ordenar el texto equivale a ordenar las fechas.
-- **Precios como `float`.** `Decimal` sería más exacto para dinero, pero SQLite no lo soporta nativamente y acá solo se registran cotizaciones de dos decimales, sin cálculos acumulativos.
-- **Pocas dependencias.** `requests` y `python-dotenv`; el resto es biblioteca estándar (`sqlite3`, `logging`, `dataclasses`).
+- **One common format for all sources.** Each source translates its API into `Cotizacion` objects, and the rest of the pipeline only knows that format. Adding a source means adding a file in `fuentes/` and an entry in `FUENTES` (`__main__.py`).
+- **Data is validated on the way in.** `Cotizacion` rejects non-positive prices and dates without a time zone. An invalid item is logged and discarded without stopping the rest; if no valid items are left, the source fails.
+- **One failing source doesn't stop the others.** Its error is logged and the program continues; the exit code reports that something failed.
+- **Retries only where they help.** Network errors, 429, and 5xx are retried with exponential backoff, honoring `Retry-After`. A 404 or a 400 is not retried. Every request has a timeout.
+- **Dates in UTC, stored as ISO text.** SQLite has no date type; with a fixed format, sorting the text is the same as sorting the dates.
+- **Prices as `float`.** `Decimal` would be more precise for money, but SQLite doesn't support it natively, and this project only records rates with two decimals, with no cumulative calculations.
+- **Few dependencies.** `requests` and `python-dotenv`; everything else is the standard library (`sqlite3`, `logging`, `dataclasses`).
 - **Docker.**
-  - Imagen `python:3.12-slim` que corre como usuario sin privilegios.
-  - `.dockerignore` como lista de permitidos, para que un `.env` o un archivo con secretos nunca entre a la imagen.
-  - [supercronic](https://github.com/aptible/supercronic) en lugar del cron clásico: pasa las variables de entorno, muestra la salida en `docker logs` y se detiene limpio. El binario se descarga verificando su SHA-256.
+  - `python:3.12-slim` image running as an unprivileged user.
+  - `.dockerignore` works as an allowlist, so a `.env` or a file with secrets doesn't end up in the image by accident.
+  - [supercronic](https://github.com/aptible/supercronic) instead of classic cron: it passes environment variables through, shows output in `docker logs`, and shuts down cleanly. The binary is verified against its SHA-256 when downloaded.
 
-## Limitaciones conocidas
+## Known limitations
 
-- La imagen descarga el binario de supercronic para **amd64**. En servidores ARM (por ejemplo, AWS Graviton o Apple Silicon) hay que cambiar la URL y el checksum en el `Dockerfile`.
-- SQLite alcanza para un solo proceso que escribe cada hora. Para varios escritores concurrentes o mucho volumen, convendría una base cliente-servidor como PostgreSQL.
+- The image downloads the **amd64** supercronic binary. On ARM servers (such as AWS Graviton or Apple Silicon), change the URL and checksum in the `Dockerfile`.
+- SQLite is enough for a single process that writes once an hour. For several concurrent writers or large volumes, a client-server database such as PostgreSQL would be a better fit.
 
-## Próximos pasos
+## Next steps
 
-- **Segunda fuente: API del BCRA.** Su endpoint de estadísticas cambiarias publica la cotización mayorista de referencia, con un formato distinto: un único valor y una fecha sin hora. La arquitectura ya contempla sumar fuentes sin tocar la base ni el orquestador.
-- **Resumen diario con un modelo de lenguaje.** Un paso opcional que tome las cotizaciones del día y genere un resumen en lenguaje natural: variaciones, brecha entre tipos y hechos destacados.
+- **Second source: the API of Argentina's central bank (BCRA).** Its exchange rate endpoint publishes the wholesale reference rate in a different format: a single value, and a date without a time.
+- **Daily summary with a language model.** An optional step that takes the day's rates and writes a plain-language summary: changes, gaps between rates, and highlights.
 
-## Cómo se construyó
+## How it was built
 
-Este proyecto lo desarrollé con [Claude Code](https://claude.com/claude-code) como asistente de programación, con una forma de trabajo definida de antemano:
+I developed this project with [Claude Code](https://claude.com/claude-code) as a coding assistant, following a way of working I set from the start:
 
-- **Yo definí el alcance y el orden.** El agente propuso la estructura y cada paso, pero no avanzaba sin mi aprobación.
-- **Cada decisión venía explicada.** Antes de implementar, el agente presentaba las alternativas y sus costos (por ejemplo, `float` frente a `Decimal`, o supercronic frente a cron). Pedí explicaciones de todo lo que no entendía, incluido el Dockerfile línea por línea.
-- **Todo se verificó contra la realidad.** El cliente HTTP se probó contra la API real y contra un servidor local, la imagen se construyó y se ejecutó, y las consultas SQL de este README se corrieron sobre datos reales.
-- **Historial trazable.** Un commit por paso, ramas y pull requests para cada etapa. Los commits llevan la coautoría del agente.
+- **I defined the scope and the order.** The agent proposed the structure and each step, but didn't move forward without my approval.
+- **Decisions came with explanations.** The agent presented the main alternatives and their trade-offs (for example, `float` versus `Decimal`, or supercronic versus cron). I asked for explanations of whatever I didn't understand, including the Dockerfile, line by line.
+- **Everything was checked against the real thing.** The HTTP client was tested against the real API and a local server, the image was built and run, and the SQL queries in this README were run on real data.
+- **Traceable history.** Commits organized by step, and pull requests from the Docker stage onward. The commits credit the agent as co-author.
 
-## Licencia
+## License
 
 [MIT](LICENSE)
