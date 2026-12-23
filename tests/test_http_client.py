@@ -121,6 +121,17 @@ def test_respeta_el_header_retry_after(servidor):
     assert time.monotonic() - inicio >= 0.9
 
 
+def test_no_espera_si_retry_after_es_excesivo(servidor):
+    servidor.responder(429, {"error": "demasiadas requests"}, headers={"Retry-After": "3600"})
+
+    inicio = time.monotonic()
+    with crear_cliente() as cliente:
+        with pytest.raises(ErrorHttp, match="HTTP 429"):
+            cliente.get_json(servidor.url)
+    assert time.monotonic() - inicio < 5
+    assert servidor.pedidos == 1
+
+
 def test_respuesta_que_no_es_json(servidor):
     servidor.responder(200, "<html>mantenimiento</html>")
 
