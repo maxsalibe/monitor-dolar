@@ -47,10 +47,12 @@ def contar_filas(ruta) -> int:
 
 def test_todo_bien_devuelve_0_y_guarda(entorno, monkeypatch):
     monkeypatch.setattr(principal, "FUENTES", {"a": fuente_ok("blue"), "b": fuente_ok("oficial")})
+    monkeypatch.setattr(principal.historico, "actualizar", lambda *args: 5)
 
     assert principal.main() == 0
     assert contar_filas(entorno / "test.db") == 2
-    assert "Fin sin errores. Guardadas: 2" in (entorno / "test.log").read_text(encoding="utf-8")
+    log = (entorno / "test.log").read_text(encoding="utf-8")
+    assert "Fin sin errores. Guardadas: 2 cotizaciones y 5 filas del histórico" in log
 
 
 def test_una_fuente_rota_no_frena_a_las_demas(entorno, monkeypatch):
