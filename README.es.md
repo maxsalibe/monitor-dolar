@@ -11,8 +11,9 @@ Está pensado como un pipeline de datos chico pero completo: configuración exte
 1. Consulta la API pública de [DolarApi](https://dolarapi.com/v1/dolares).
 2. Valida cada cotización y la convierte a un formato común, independiente de la fuente.
 3. Guarda una fila por **fecha de consulta, tipo de dólar y fuente** en SQLite.
-4. Registra todo en un log que rota por tamaño. Si algo falla, reintenta; si igual no se puede, lo deja registrado y termina con un código de error.
-5. En Docker, se ejecuta de lunes a viernes, cada hora de 10 a 18 (hora argentina).
+4. Mantiene un histórico diario desde 2011, tomado de [ArgentinaDatos](https://api.argentinadatos.com/v1/cotizaciones/dolares). Si el programa estuvo un tiempo sin correr, la próxima ejecución completa los días que falten.
+5. Registra todo en un log que rota por tamaño. Si algo falla, reintenta; si igual no se puede, lo deja registrado y termina con un código de error.
+6. En Docker, se ejecuta de lunes a viernes, cada hora de 10 a 18 (hora argentina).
 
 ```mermaid
 flowchart LR
@@ -20,6 +21,9 @@ flowchart LR
     main --> fuente["fuentes/dolarapi.py"]
     fuente -- "GET con timeout<br/>y reintentos" --> api[("DolarApi")]
     fuente -- "list[Cotizacion]" --> main
+    main --> hist["historico.py"]
+    hist -- "solo si falta<br/>algún día" --> api2[("ArgentinaDatos")]
+    hist --> db
     main --> db["db.py"] --> sqlite[("SQLite<br/>data/cotizaciones.db")]
     main -. "info y errores" .-> log["logs/monitor_dolar.log"]
 ```
@@ -34,9 +38,11 @@ monitor-dolar/
 │   ├── logging_setup.py   # log a consola y a archivo rotativo
 │   ├── http_client.py     # sesión HTTP con timeout y reintentos
 │   ├── db.py              # esquema e inserción en SQLite
+│   ├── historico.py       # mantiene al día el histórico diario
 │   └── fuentes/
-│       ├── modelo.py      # Cotizacion: el formato común de todas las fuentes
-│       └── dolarapi.py    # DolarApi → Cotizacion
+│       ├── modelo.py      # formatos comunes: Cotizacion y CotizacionDiaria
+│       ├── dolarapi.py    # DolarApi → Cotizacion
+│       └── argentinadatos.py  # ArgentinaDatos → CotizacionDiaria
 ├── tests/                 # pytest, sin depender de la red
 ├── Dockerfile
 ├── docker-compose.yml
@@ -97,6 +103,7 @@ Se configura con variables de entorno o con un archivo `.env` (ver [`.env.exampl
 |---|---|---|
 | `DB_PATH` | `data/cotizaciones.db` | Ruta de la base. Las rutas relativas se resuelven desde la raíz del proyecto. |
 | `DOLARAPI_BASE_URL` | `https://dolarapi.com/v1` | URL base de DolarApi. |
+| `ARGENTINADATOS_BASE_URL` | `https://api.argentinadatos.com/v1` | URL base de ArgentinaDatos. |
 | `HTTP_TIMEOUT` | `10` | Segundos máximos de espera por request. |
 | `HTTP_MAX_RETRIES` | `3` | Reintentos ante errores de red, 429 y 5xx. |
 | `HTTP_BACKOFF_FACTOR` | `1` | Factor de espera entre reintentos (0 s, 2 s, 4 s…). Respeta `Retry-After`. |
@@ -107,7 +114,7 @@ Si un valor es inválido, el programa no arranca y el mensaje indica qué variab
 
 ## Datos
 
-Una sola tabla, `cotizaciones`:
+Dos tablas. `cotizaciones` guarda el valor en el momento de cada consulta:
 
 | Columna | Tipo | Descripción |
 |---|---|---|
@@ -122,6 +129,19 @@ Una sola tabla, `cotizaciones`:
 `UNIQUE (fecha_consulta, tipo, fuente)` evita duplicados si una ejecución se repite. Un `CHECK` exige que haya compra o venta.
 
 Cada ejecución registra el valor de todos los tipos en ese momento, aunque no hayan cambiado. Para quedarse solo con los cambios reales, se puede filtrar por `fecha_actualizacion`.
+
+`historico` guarda un valor por día:
+
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | INTEGER | Clave autoincremental |
+| `fecha` | TEXT | El día (`AAAA-MM-DD`) |
+| `fuente` | TEXT | De dónde vino el dato: `argentinadatos` |
+| `tipo` | TEXT | Los mismos nombres de arriba, más `solidario`, un tipo que dejó de publicarse en 2023 |
+| `compra` | REAL | Precio de compra, o `NULL` |
+| `venta` | REAL | Precio de venta, o `NULL` |
+
+`UNIQUE (fecha, tipo, fuente)` mantiene una fila por día. Si la fuente corrige un valor pasado, la fila se actualiza la próxima vez que se descarga el histórico.
 
 ### Consultas de ejemplo
 
@@ -150,6 +170,17 @@ WHERE blue.tipo = 'blue'
 ORDER BY blue.fecha_consulta DESC;
 ```
 
+Variación diaria del blue en la última semana:
+
+```sql
+SELECT fecha, venta,
+       ROUND((venta / LAG(venta) OVER (ORDER BY fecha) - 1) * 100, 2) AS variacion_pct
+FROM historico
+WHERE tipo = 'blue'
+ORDER BY fecha DESC
+LIMIT 7;
+```
+
 ## Tests
 
 ```bash
@@ -159,13 +190,15 @@ python -m pytest
 Los tests no dependen de la red ni de la base o el `.env` reales:
 
 - **Cliente HTTP:** se prueba contra un servidor HTTP local levantado en el propio test, para verificar que los reintentos ocurren de verdad (los hace urllib3, por debajo de `requests`, así que un mock de `requests` los saltearía).
-- **DolarApi:** usa un extracto de una respuesta real, más elementos rotos de distintas formas.
+- **DolarApi y ArgentinaDatos:** usan extractos de respuestas reales, más elementos rotos de distintas formas.
 - **SQLite y punto de entrada:** usan bases y logs temporales, y fuentes falsas.
 
 ## Decisiones de diseño
 
-- **Formato común para todas las fuentes.** Cada fuente traduce su API a objetos `Cotizacion`; la base y el orquestador solo conocen ese formato. Sumar una fuente es agregar un archivo en `fuentes/` y una línea en `FUENTES` (`__main__.py`).
-- **Los datos se validan al entrar.** `Cotizacion` rechaza precios no positivos y fechas sin zona horaria. Un elemento inválido se descarta y se registra, sin frenar al resto; si no queda ninguno válido, la fuente falla.
+- **Las fuentes están aisladas del resto.** Cada una traduce su API a un formato común, y el resto del pipeline solo conoce ese formato. Sumar otra fuente de cotizaciones del momento es agregar un archivo en `fuentes/` y una entrada en `FUENTES` (`__main__.py`).
+- **Dos tablas, porque responden preguntas distintas.** `cotizaciones` registra cuánto valía cada dólar en el momento de una consulta; `historico`, cuánto valió en un día.
+- **El histórico se descarga solo cuando falta algún día.** La API devuelve la serie completa (unos 3 MB), y bajarla en cada ejecución sería un desperdicio.
+- **Los datos se validan al entrar.** Los formatos comunes rechazan precios no positivos y fechas sin zona horaria. Un elemento inválido se descarta y se registra, sin frenar al resto; si no queda ninguno válido, la fuente falla.
 - **Una fuente caída no frena a las demás.** Su error se registra y el programa sigue; el código de salida avisa que algo falló.
 - **Reintentos solo donde sirven.** Errores de red, 429 y 5xx, con backoff exponencial y respetando `Retry-After`. Un 404 o un 400 no se reintentan. Siempre con timeout.
 - **Fechas en UTC y en texto ISO.** SQLite no tiene tipo fecha; con un formato fijo, ordenar el texto equivale a ordenar las fechas.
@@ -183,8 +216,8 @@ Los tests no dependen de la red ni de la base o el `.env` reales:
 
 ## Próximos pasos
 
-- **Segunda fuente: API del BCRA.** Su endpoint de estadísticas cambiarias publica la cotización mayorista de referencia, con un formato distinto: un único valor y una fecha sin hora.
 - **Resumen diario con un modelo de lenguaje.** Un paso opcional que tome las cotizaciones del día y genere un resumen en lenguaje natural: variaciones, brecha entre tipos y hechos destacados.
+- **Dashboard en Grafana** con la evolución de cada tipo de cambio.
 
 ## Cómo se construyó
 

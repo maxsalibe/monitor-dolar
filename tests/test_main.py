@@ -22,6 +22,8 @@ from monitor_dolar.logging_setup import _quitar_handlers_propios
 def entorno(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
     monkeypatch.setenv("LOG_PATH", str(tmp_path / "test.log"))
+    # Sin esto, los tests saldrían a la red a buscar el histórico real.
+    monkeypatch.setattr(principal.historico, "actualizar", lambda *args: 0)
     yield tmp_path
     _quitar_handlers_propios(logging.getLogger())  # cerrar el archivo de log
 
@@ -45,10 +47,12 @@ def contar_filas(ruta) -> int:
 
 def test_todo_bien_devuelve_0_y_guarda(entorno, monkeypatch):
     monkeypatch.setattr(principal, "FUENTES", {"a": fuente_ok("blue"), "b": fuente_ok("oficial")})
+    monkeypatch.setattr(principal.historico, "actualizar", lambda *args: 5)
 
     assert principal.main() == 0
     assert contar_filas(entorno / "test.db") == 2
-    assert "Fin sin errores. Guardadas: 2" in (entorno / "test.log").read_text(encoding="utf-8")
+    log = (entorno / "test.log").read_text(encoding="utf-8")
+    assert "Fin sin errores. Guardadas: 2 cotizaciones y 5 filas del histórico" in log
 
 
 def test_una_fuente_rota_no_frena_a_las_demas(entorno, monkeypatch):
@@ -59,6 +63,19 @@ def test_una_fuente_rota_no_frena_a_las_demas(entorno, monkeypatch):
     log = (entorno / "test.log").read_text(encoding="utf-8")
     assert "No se pudo consultar rota: falsa: HTTP 503" in log
     assert "Fin con errores en: rota" in log
+
+
+def test_si_falla_el_historico_se_guardan_igual_las_cotizaciones(entorno, monkeypatch):
+    def historico_roto(*args):
+        raise ErrorDeFuente("argentinadatos: HTTP 503")
+
+    monkeypatch.setattr(principal, "FUENTES", {"buena": fuente_ok("blue")})
+    monkeypatch.setattr(principal.historico, "actualizar", historico_roto)
+
+    assert principal.main() == 1
+    assert contar_filas(entorno / "test.db") == 1
+    log = (entorno / "test.log").read_text(encoding="utf-8")
+    assert "No se pudo actualizar el histórico: argentinadatos: HTTP 503" in log
 
 
 def test_error_inesperado_queda_en_el_log_y_devuelve_1(entorno, monkeypatch):

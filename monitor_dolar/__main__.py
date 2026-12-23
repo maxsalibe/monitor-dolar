@@ -1,6 +1,7 @@
 """Punto de entrada: `python -m monitor_dolar`.
 
-Orquesta el pipeline: consulta cada fuente y guarda las cotizaciones en la base.
+Orquesta el pipeline: consulta cada fuente, guarda las cotizaciones en la base y pone
+al día el histórico diario.
 
 Códigos de salida (los usan cron y Docker para saber si la ejecución salió bien):
     0  todo bien
@@ -16,7 +17,7 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 
-from monitor_dolar import db
+from monitor_dolar import db, historico
 from monitor_dolar.config import Config, ErrorDeConfiguracion, cargar_config
 from monitor_dolar.fuentes import dolarapi
 from monitor_dolar.fuentes.modelo import Cotizacion, ErrorDeFuente
@@ -26,7 +27,7 @@ from monitor_dolar.logging_setup import configurar_logging
 logger = logging.getLogger("monitor_dolar")
 
 # Cada fuente es una función que recibe el cliente HTTP, la configuración y la fecha de
-# consulta, y devuelve cotizaciones. Sumar el BCRA va a ser agregar una línea acá.
+# consulta, y devuelve cotizaciones. Sumar otra fuente es agregar una entrada acá.
 Fuente = Callable[[ClienteHttp, Config, datetime], list[Cotizacion]]
 
 FUENTES: dict[str, Fuente] = {
@@ -61,6 +62,7 @@ def _ejecutar(config: Config) -> int:
 
     fuentes_con_error = []
     total_insertadas = 0
+    cambios_historico = 0
 
     with ClienteHttp(config) as cliente, closing(db.conectar(config.db_path)) as conexion:
         for nombre, obtener in FUENTES.items():
@@ -77,11 +79,19 @@ def _ejecutar(config: Config) -> int:
             total_insertadas += insertadas
             logger.info("%s: %d cotizaciones guardadas", nombre, insertadas)
 
+        # Va al final: si falla, las cotizaciones del momento ya quedaron guardadas.
+        try:
+            cambios_historico = historico.actualizar(cliente, config, conexion, fecha_consulta)
+        except ErrorDeFuente as error:
+            logger.error("No se pudo actualizar el histórico: %s", error)
+            fuentes_con_error.append("histórico")
+
+    resumen = f"Guardadas: {total_insertadas} cotizaciones y {cambios_historico} filas del histórico"
     if fuentes_con_error:
-        logger.error("Fin con errores en: %s. Guardadas: %d", ", ".join(fuentes_con_error), total_insertadas)
+        logger.error("Fin con errores en: %s. %s", ", ".join(fuentes_con_error), resumen)
         return 1
 
-    logger.info("Fin sin errores. Guardadas: %d", total_insertadas)
+    logger.info("Fin sin errores. %s", resumen)
     return 0
 
 

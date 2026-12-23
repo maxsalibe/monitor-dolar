@@ -1,15 +1,18 @@
 """Formato común de una cotización, compartido por todas las fuentes.
 
-Cada fuente (DolarApi, más adelante el BCRA) traduce su respuesta a objetos Cotizacion.
-El resto del pipeline (la base de datos, el log) trabaja solo con este formato,
-así que sumar una fuente nueva no obliga a tocar nada más.
+Hay dos formatos, según qué representa el dato:
+- Cotizacion: el valor en el momento en que lo consultamos (DolarApi).
+- CotizacionDiaria: el valor de un día, de una serie histórica (ArgentinaDatos).
+
+Cada fuente traduce su respuesta a uno de los dos, y el resto del pipeline trabaja solo
+con ellos, sin conocer el formato de cada API.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 
 class ErrorDeFuente(Exception):
@@ -43,23 +46,47 @@ class Cotizacion:
     fecha_actualizacion: datetime
 
     def __post_init__(self) -> None:
-        # La dataclass es frozen, así que para normalizar hay que usar object.__setattr__.
-        # Es el patrón estándar para ajustar campos dentro de __post_init__.
-        object.__setattr__(self, "fuente", _normalizar_nombre("fuente", self.fuente))
-        object.__setattr__(self, "tipo", _normalizar_nombre("tipo", self.tipo))
-
-        _validar_precio("compra", self.compra)
-        _validar_precio("venta", self.venta)
-        # Las APIs mandan a veces 1600 (int) y a veces 1655.5 (float): unificamos en float.
-        for campo in ("compra", "venta"):
-            valor = getattr(self, campo)
-            if valor is not None:
-                object.__setattr__(self, campo, float(valor))
-        if self.compra is None and self.venta is None:
-            raise ValueError(f"La cotización {self.fuente}/{self.tipo} no tiene ni compra ni venta")
-
+        _normalizar_campos_comunes(self)
         _validar_fecha_con_zona("fecha_consulta", self.fecha_consulta)
         _validar_fecha_con_zona("fecha_actualizacion", self.fecha_actualizacion)
+
+
+@dataclass(frozen=True)
+class CotizacionDiaria:
+    """El valor de un tipo de dólar en un día, según una serie histórica.
+
+    `fecha` es un día (date), sin hora: la fuente no informa el momento exacto.
+    El resto de los campos sigue las mismas reglas que en Cotizacion.
+    """
+
+    fuente: str
+    tipo: str
+    compra: float | None
+    venta: float | None
+    fecha: date
+
+    def __post_init__(self) -> None:
+        _normalizar_campos_comunes(self)
+        # datetime es subclase de date: lo excluimos para no guardar una hora por error.
+        if isinstance(self.fecha, datetime) or not isinstance(self.fecha, date):
+            raise TypeError(f"fecha debe ser un date, se recibió {self.fecha!r}")
+
+
+def _normalizar_campos_comunes(c: Cotizacion | CotizacionDiaria) -> None:
+    """Normaliza y valida fuente, tipo, compra y venta."""
+    # Las dataclasses son frozen, así que para normalizar hay que usar object.__setattr__.
+    # Es el patrón estándar para ajustar campos dentro de __post_init__.
+    object.__setattr__(c, "fuente", _normalizar_nombre("fuente", c.fuente))
+    object.__setattr__(c, "tipo", _normalizar_nombre("tipo", c.tipo))
+
+    # Las APIs mandan a veces 1600 (int) y a veces 1655.5 (float): unificamos en float.
+    for campo in ("compra", "venta"):
+        valor = getattr(c, campo)
+        _validar_precio(campo, valor)
+        if valor is not None:
+            object.__setattr__(c, campo, float(valor))
+    if c.compra is None and c.venta is None:
+        raise ValueError(f"La cotización {c.fuente}/{c.tipo} no tiene ni compra ni venta")
 
 
 def _normalizar_nombre(campo: str, valor: str) -> str:

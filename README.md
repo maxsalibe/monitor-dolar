@@ -27,8 +27,9 @@ Argentina has several exchange rates for the US dollar at the same time. The gap
 1. Queries the public [DolarApi](https://dolarapi.com/v1/dolares) API.
 2. Validates each rate and converts it to a common format that doesn't depend on the source.
 3. Stores one row per **query time, dollar type, and source** in SQLite.
-4. Logs everything to a file that rotates by size. If a request fails, it retries; if it still fails, it logs the error and exits with an error code.
-5. In Docker, it runs Monday to Friday, every hour from 10:00 to 18:00 (Argentina time).
+4. Keeps a daily history going back to 2011, from [ArgentinaDatos](https://api.argentinadatos.com/v1/cotizaciones/dolares). If the program hasn't run for a while, the next run fills in the missing days.
+5. Logs everything to a file that rotates by size. If a request fails, it retries; if it still fails, it logs the error and exits with an error code.
+6. In Docker, it runs Monday to Friday, every hour from 10:00 to 18:00 (Argentina time).
 
 ```mermaid
 flowchart LR
@@ -36,6 +37,9 @@ flowchart LR
     main --> fuente["fuentes/dolarapi.py"]
     fuente -- "GET with timeout<br/>and retries" --> api[("DolarApi")]
     fuente -- "list[Cotizacion]" --> main
+    main --> hist["historico.py"]
+    hist -- "only if a day<br/>is missing" --> api2[("ArgentinaDatos")]
+    hist --> db
     main --> db["db.py"] --> sqlite[("SQLite<br/>data/cotizaciones.db")]
     main -. "info and errors" .-> log["logs/monitor_dolar.log"]
 ```
@@ -50,9 +54,11 @@ monitor-dolar/
 │   ├── logging_setup.py   # logs to the console and to a rotating file
 │   ├── http_client.py     # HTTP session with timeout and retries
 │   ├── db.py              # SQLite schema and inserts
+│   ├── historico.py       # keeps the daily history up to date
 │   └── fuentes/           # "sources"
-│       ├── modelo.py      # Cotizacion ("rate"): the common format for all sources
-│       └── dolarapi.py    # DolarApi → Cotizacion
+│       ├── modelo.py      # common formats: Cotizacion ("rate") and CotizacionDiaria ("daily rate")
+│       ├── dolarapi.py    # DolarApi → Cotizacion
+│       └── argentinadatos.py  # ArgentinaDatos → CotizacionDiaria
 ├── tests/                 # pytest, no network access needed
 ├── Dockerfile
 ├── docker-compose.yml
@@ -115,6 +121,7 @@ Settings come from environment variables or from a `.env` file (see [`.env.examp
 |---|---|---|
 | `DB_PATH` | `data/cotizaciones.db` | Database path. Relative paths are resolved from the project root. |
 | `DOLARAPI_BASE_URL` | `https://dolarapi.com/v1` | DolarApi base URL. |
+| `ARGENTINADATOS_BASE_URL` | `https://api.argentinadatos.com/v1` | ArgentinaDatos base URL. |
 | `HTTP_TIMEOUT` | `10` | Maximum seconds to wait per request. |
 | `HTTP_MAX_RETRIES` | `3` | Retries on network errors, 429, and 5xx. |
 | `HTTP_BACKOFF_FACTOR` | `1` | Backoff factor between retries (0 s, 2 s, 4 s…). `Retry-After` is honored. |
@@ -125,7 +132,7 @@ If a value is invalid, the program doesn't start, and the message says which var
 
 ## Data
 
-A single table, `cotizaciones` ("rates"):
+Two tables. `cotizaciones` ("rates") stores the value at the moment of each query:
 
 | Column | Type | Description |
 |---|---|---|
@@ -140,6 +147,19 @@ A single table, `cotizaciones` ("rates"):
 `UNIQUE (fecha_consulta, tipo, fuente)` prevents duplicates if a run is repeated. A `CHECK` requires at least one of the two prices.
 
 Each run records every rate at that moment, even if it hasn't changed. To keep only actual changes, filter by `fecha_actualizacion`.
+
+`historico` ("history") stores one value per day:
+
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER | Auto-assigned key |
+| `fecha` | TEXT | The day (`YYYY-MM-DD`) |
+| `fuente` | TEXT | Source of the data: `argentinadatos` |
+| `tipo` | TEXT | Same names as above, plus `solidario`, a rate that was discontinued in 2023 |
+| `compra` | REAL | Buy price in pesos, or `NULL` |
+| `venta` | REAL | Sell price in pesos, or `NULL` |
+
+`UNIQUE (fecha, tipo, fuente)` keeps one row per day. If the source corrects a past value, the row is updated the next time the history is downloaded.
 
 ### Sample queries
 
@@ -168,6 +188,17 @@ WHERE blue.tipo = 'blue'
 ORDER BY blue.fecha_consulta DESC;
 ```
 
+Daily change of the blue rate over the last week (`variacion_pct`, in percent):
+
+```sql
+SELECT fecha, venta,
+       ROUND((venta / LAG(venta) OVER (ORDER BY fecha) - 1) * 100, 2) AS variacion_pct
+FROM historico
+WHERE tipo = 'blue'
+ORDER BY fecha DESC
+LIMIT 7;
+```
+
 ## Tests
 
 ```bash
@@ -177,13 +208,15 @@ python -m pytest
 The tests don't depend on the network or on the real database or `.env`:
 
 - **HTTP client:** tested against a local HTTP server started by the test itself, to verify that retries really happen. urllib3 performs them underneath `requests`, so mocking `requests` would skip them.
-- **DolarApi:** uses an excerpt of a real response, plus items broken in different ways.
+- **DolarApi and ArgentinaDatos:** use excerpts of real responses, plus items broken in different ways.
 - **SQLite and entry point:** use temporary databases and logs, and fake sources.
 
 ## Design decisions
 
-- **One common format for all sources.** Each source translates its API into `Cotizacion` objects, and the rest of the pipeline only knows that format. Adding a source means adding a file in `fuentes/` and an entry in `FUENTES` (`__main__.py`).
-- **Data is validated on the way in.** `Cotizacion` rejects non-positive prices and dates without a time zone. An invalid item is logged and discarded without stopping the rest; if no valid items are left, the source fails.
+- **Sources are isolated from the rest.** Each one translates its API into a common format, and the rest of the pipeline only knows that format. Adding another source of current rates means adding a file in `fuentes/` and an entry in `FUENTES` (`__main__.py`).
+- **Two tables, because they answer different questions.** `cotizaciones` records what each rate was at the moment of a query; `historico`, what it was on a given day.
+- **The history is downloaded only when a day is missing.** The API returns the full series (about 3 MB), so downloading it on every hourly run would be wasteful.
+- **Data is validated on the way in.** The common formats reject non-positive prices and dates without a time zone. An invalid item is logged and discarded without stopping the rest; if no valid items are left, the source fails.
 - **One failing source doesn't stop the others.** Its error is logged and the program continues; the exit code reports that something failed.
 - **Retries only where they help.** Network errors, 429, and 5xx are retried with exponential backoff, honoring `Retry-After`. A 404 or a 400 is not retried. Every request has a timeout.
 - **Dates in UTC, stored as ISO text.** SQLite has no date type; with a fixed format, sorting the text is the same as sorting the dates.
@@ -201,8 +234,8 @@ The tests don't depend on the network or on the real database or `.env`:
 
 ## Next steps
 
-- **Second source: the API of Argentina's central bank (BCRA).** Its exchange rate endpoint publishes the wholesale reference rate in a different format: a single value, and a date without a time.
 - **Daily summary with a language model.** An optional step that takes the day's rates and writes a plain-language summary: changes, gaps between rates, and highlights.
+- **Grafana dashboard** showing how each rate has changed over time.
 
 ## How it was built
 
