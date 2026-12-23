@@ -2,6 +2,8 @@
 
 [English](README.md) | **Español**
 
+[![Tests](https://github.com/maxsalibe/monitor-dolar/actions/workflows/tests.yml/badge.svg)](https://github.com/maxsalibe/monitor-dolar/actions/workflows/tests.yml)
+
 Pipeline en Python que consulta las cotizaciones del dólar en Argentina (oficial, blue, MEP, CCL y otras), las guarda en SQLite y corre solo, programado con Docker y cron.
 
 Está pensado como un pipeline de datos chico pero completo: configuración externa, reintentos ante fallas, registro de errores, validación de datos, tests y despliegue en contenedor.
@@ -44,6 +46,7 @@ monitor-dolar/
 │       ├── dolarapi.py    # DolarApi → Cotizacion
 │       └── argentinadatos.py  # ArgentinaDatos → CotizacionDiaria
 ├── tests/                 # pytest, sin depender de la red
+├── .github/workflows/     # corre los tests en GitHub
 ├── Dockerfile
 ├── docker-compose.yml
 ├── crontab                # programación que usa supercronic
@@ -106,7 +109,7 @@ Se configura con variables de entorno o con un archivo `.env` (ver [`.env.exampl
 | `ARGENTINADATOS_BASE_URL` | `https://api.argentinadatos.com/v1` | URL base de ArgentinaDatos. |
 | `HTTP_TIMEOUT` | `10` | Segundos máximos de espera por request. |
 | `HTTP_MAX_RETRIES` | `3` | Reintentos ante errores de red, 429 y 5xx. |
-| `HTTP_BACKOFF_FACTOR` | `1` | Factor de espera entre reintentos (0 s, 2 s, 4 s…). Respeta `Retry-After`. |
+| `HTTP_BACKOFF_FACTOR` | `1` | Factor de espera entre reintentos (0 s, 2 s, 4 s…). Respeta `Retry-After` hasta 60 s. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` o `CRITICAL`. |
 | `LOG_PATH` | `logs/monitor_dolar.log` | Archivo de log. Rota al llegar a 1 MB y conserva 5 anteriores. |
 
@@ -193,14 +196,16 @@ Los tests no dependen de la red ni de la base o el `.env` reales:
 - **DolarApi y ArgentinaDatos:** usan extractos de respuestas reales, más elementos rotos de distintas formas.
 - **SQLite y punto de entrada:** usan bases y logs temporales, y fuentes falsas.
 
+GitHub Actions los corre en cada pull request y en cada cambio a `main`, con Python 3.11 y 3.12.
+
 ## Decisiones de diseño
 
 - **Las fuentes están aisladas del resto.** Cada una traduce su API a un formato común, y el resto del pipeline solo conoce ese formato. Sumar otra fuente de cotizaciones del momento es agregar un archivo en `fuentes/` y una entrada en `FUENTES` (`__main__.py`).
 - **Dos tablas, porque responden preguntas distintas.** `cotizaciones` registra cuánto valía cada dólar en el momento de una consulta; `historico`, cuánto valió en un día.
 - **El histórico se descarga solo cuando falta algún día.** La API devuelve la serie completa (unos 3 MB), y bajarla en cada ejecución sería un desperdicio.
-- **Los datos se validan al entrar.** Los formatos comunes rechazan precios no positivos y fechas sin zona horaria. Un elemento inválido se descarta y se registra, sin frenar al resto; si no queda ninguno válido, la fuente falla.
+- **Los datos se validan al entrar.** Los formatos comunes rechazan precios no positivos y momentos de consulta sin zona horaria. Un elemento inválido se descarta y se registra, sin frenar al resto; si no queda ninguno válido, la fuente falla.
 - **Una fuente caída no frena a las demás.** Su error se registra y el programa sigue; el código de salida avisa que algo falló.
-- **Reintentos solo donde sirven.** Errores de red, 429 y 5xx, con backoff exponencial y respetando `Retry-After`. Un 404 o un 400 no se reintentan. Siempre con timeout.
+- **Reintentos solo donde sirven.** Errores de red, 429 y 5xx, con backoff exponencial y respetando `Retry-After` hasta 60 segundos. Si una API pide esperar más, el pedido falla y se vuelve a intentar en la próxima ejecución. Un 404 o un 400 no se reintentan. Siempre con timeout.
 - **Fechas en UTC y en texto ISO.** SQLite no tiene tipo fecha; con un formato fijo, ordenar el texto equivale a ordenar las fechas.
 - **Precios como `float`.** `Decimal` sería más exacto para dinero, pero SQLite no lo soporta nativamente y acá solo se registran cotizaciones de dos decimales, sin cálculos acumulativos.
 - **Pocas dependencias.** `requests` y `python-dotenv`; el resto es biblioteca estándar (`sqlite3`, `logging`, `dataclasses`).
@@ -213,6 +218,7 @@ Los tests no dependen de la red ni de la base o el `.env` reales:
 
 - La imagen descarga el binario de supercronic para **amd64**. En servidores ARM (por ejemplo, AWS Graviton o Apple Silicon) hay que cambiar la URL y el checksum en el `Dockerfile`.
 - SQLite alcanza para un solo proceso que escribe cada hora. Para varios escritores concurrentes o mucho volumen, convendría una base cliente-servidor como PostgreSQL.
+- **El histórico contiene un error de la fuente.** El `mayorista` queda en 366,45 desde la devaluación de diciembre de 2023 hasta el 10/01/2024, mientras el oficial ya superaba los 800. Los datos se guardan como se publican, así que un gráfico de ese período muestra un salto falso.
 
 ## Próximos pasos
 

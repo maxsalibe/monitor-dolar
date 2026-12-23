@@ -2,6 +2,8 @@
 
 **English** | [Español](README.es.md)
 
+[![Tests](https://github.com/maxsalibe/monitor-dolar/actions/workflows/tests.yml/badge.svg)](https://github.com/maxsalibe/monitor-dolar/actions/workflows/tests.yml)
+
 A Python pipeline that fetches US dollar exchange rates in Argentina, stores them in SQLite, and runs on a schedule with Docker and cron.
 
 It is meant to be a small but complete data pipeline: external configuration, retries on failure, error logging, data validation, tests, and containerized deployment.
@@ -60,6 +62,7 @@ monitor-dolar/
 │       ├── dolarapi.py    # DolarApi → Cotizacion
 │       └── argentinadatos.py  # ArgentinaDatos → CotizacionDiaria
 ├── tests/                 # pytest, no network access needed
+├── .github/workflows/     # runs the tests on GitHub
 ├── Dockerfile
 ├── docker-compose.yml
 ├── crontab                # schedule used by supercronic
@@ -124,7 +127,7 @@ Settings come from environment variables or from a `.env` file (see [`.env.examp
 | `ARGENTINADATOS_BASE_URL` | `https://api.argentinadatos.com/v1` | ArgentinaDatos base URL. |
 | `HTTP_TIMEOUT` | `10` | Maximum seconds to wait per request. |
 | `HTTP_MAX_RETRIES` | `3` | Retries on network errors, 429, and 5xx. |
-| `HTTP_BACKOFF_FACTOR` | `1` | Backoff factor between retries (0 s, 2 s, 4 s…). `Retry-After` is honored. |
+| `HTTP_BACKOFF_FACTOR` | `1` | Backoff factor between retries (0 s, 2 s, 4 s…). `Retry-After` is honored up to 60 s. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 | `LOG_PATH` | `logs/monitor_dolar.log` | Log file. Rotates at 1 MB and keeps the 5 previous files. |
 
@@ -211,14 +214,16 @@ The tests don't depend on the network or on the real database or `.env`:
 - **DolarApi and ArgentinaDatos:** use excerpts of real responses, plus items broken in different ways.
 - **SQLite and entry point:** use temporary databases and logs, and fake sources.
 
+GitHub Actions runs them on every pull request and every change to `main`, with Python 3.11 and 3.12.
+
 ## Design decisions
 
 - **Sources are isolated from the rest.** Each one translates its API into a common format, and the rest of the pipeline only knows that format. Adding another source of current rates means adding a file in `fuentes/` and an entry in `FUENTES` (`__main__.py`).
 - **Two tables, because they answer different questions.** `cotizaciones` records what each rate was at the moment of a query; `historico`, what it was on a given day.
 - **The history is downloaded only when a day is missing.** The API returns the full series (about 3 MB), so downloading it on every hourly run would be wasteful.
-- **Data is validated on the way in.** The common formats reject non-positive prices and dates without a time zone. An invalid item is logged and discarded without stopping the rest; if no valid items are left, the source fails.
+- **Data is validated on the way in.** The common formats reject non-positive prices, and query times without a time zone. An invalid item is logged and discarded without stopping the rest; if no valid items are left, the source fails.
 - **One failing source doesn't stop the others.** Its error is logged and the program continues; the exit code reports that something failed.
-- **Retries only where they help.** Network errors, 429, and 5xx are retried with exponential backoff, honoring `Retry-After`. A 404 or a 400 is not retried. Every request has a timeout.
+- **Retries only where they help.** Network errors, 429, and 5xx are retried with exponential backoff, honoring `Retry-After` up to 60 seconds. If an API asks for a longer wait, the request fails and the next run tries again. A 404 or a 400 is not retried. Every request has a timeout.
 - **Dates in UTC, stored as ISO text.** SQLite has no date type; with a fixed format, sorting the text is the same as sorting the dates.
 - **Prices as `float`.** `Decimal` would be more precise for money, but SQLite doesn't support it natively, and this project only records rates with two decimals, with no cumulative calculations.
 - **Few dependencies.** `requests` and `python-dotenv`; everything else is the standard library (`sqlite3`, `logging`, `dataclasses`).
@@ -231,6 +236,7 @@ The tests don't depend on the network or on the real database or `.env`:
 
 - The image downloads the **amd64** supercronic binary. On ARM servers (such as AWS Graviton or Apple Silicon), change the URL and checksum in the `Dockerfile`.
 - SQLite is enough for a single process that writes once an hour. For several concurrent writers or large volumes, a client-server database such as PostgreSQL would be a better fit.
+- **The history contains an error from the source.** The `mayorista` rate stays at 366.45 from the December 2023 devaluation until January 10, 2024, while the official rate was already above 800. The data is stored as published, so a chart of that period shows a false jump.
 
 ## Next steps
 
