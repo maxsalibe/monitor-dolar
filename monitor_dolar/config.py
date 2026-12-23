@@ -33,6 +33,7 @@ class Config:
 
     db_path: Path
     dolarapi_base_url: str
+    argentinadatos_base_url: str
     http_timeout: float
     http_max_retries: int
     http_backoff_factor: float
@@ -54,6 +55,9 @@ def cargar_config(entorno: Mapping[str, str] | None = None) -> Config:
     return Config(
         db_path=_leer_ruta(entorno, "DB_PATH", "data/cotizaciones.db"),
         dolarapi_base_url=_leer_url(entorno, "DOLARAPI_BASE_URL", "https://dolarapi.com/v1"),
+        argentinadatos_base_url=_leer_url(
+            entorno, "ARGENTINADATOS_BASE_URL", "https://api.argentinadatos.com/v1"
+        ),
         http_timeout=_leer_float(entorno, "HTTP_TIMEOUT", 10.0, minimo=0.1),
         http_max_retries=_leer_int(entorno, "HTTP_MAX_RETRIES", 3, minimo=0),
         http_backoff_factor=_leer_float(entorno, "HTTP_BACKOFF_FACTOR", 1.0, minimo=0.0),
