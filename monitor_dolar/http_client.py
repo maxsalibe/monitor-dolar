@@ -18,6 +18,7 @@ from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
 
 from monitor_dolar.config import Config
@@ -28,6 +29,10 @@ logger = logging.getLogger(__name__)
 # Un 4xx distinto (404, 400...) es un error nuestro: reintentar no lo arregla.
 STATUS_REINTENTABLES = (429, 500, 502, 503, 504)
 
+# Una API saturada puede pedir, con Retry-After, que esperemos horas. Más allá de este límite
+# conviene fallar y dejarlo registrado: la próxima ejecución lo vuelve a intentar.
+ESPERA_MAXIMA_SEGUNDOS = 60
+
 # Identificarse con un nombre propio es una cortesía con las APIs públicas.
 USER_AGENT = "monitor-dolar/0.1"
 
@@ -36,13 +41,27 @@ class ErrorHttp(Exception):
     """No se pudo obtener una respuesta válida, incluso después de los reintentos."""
 
 
+class ReintentosConLimite(Retry):
+    """Retry de urllib3 que se da por vencido si Retry-After pide esperar demasiado."""
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        # urllib3 llama a este método antes de cada reintento, y MaxRetryError es su forma
+        # de decir "no hay más": con raise_on_status=False, devuelve la última respuesta.
+        if response is not None:
+            espera = self.get_retry_after(response)
+            if espera is not None and espera > ESPERA_MAXIMA_SEGUNDOS:
+                logger.warning("%s pide esperar %.0f s: no se reintenta", url, espera)
+                raise MaxRetryError(_pool, url)
+        return super().increment(method, url, response, error, _pool, _stacktrace)
+
+
 class ClienteHttp:
     def __init__(self, config: Config) -> None:
         self.timeout = config.http_timeout
         self.sesion = requests.Session()
         self.sesion.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
 
-        reintentos = Retry(
+        reintentos = ReintentosConLimite(
             total=config.http_max_retries,
             backoff_factor=config.http_backoff_factor,
             status_forcelist=STATUS_REINTENTABLES,
