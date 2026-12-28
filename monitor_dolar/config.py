@@ -39,6 +39,7 @@ class Config:
     http_backoff_factor: float
     log_level: str
     log_path: Path
+    agente_modelo: str
 
 
 def cargar_config(entorno: Mapping[str, str] | None = None) -> Config:
@@ -63,6 +64,7 @@ def cargar_config(entorno: Mapping[str, str] | None = None) -> Config:
         http_backoff_factor=_leer_float(entorno, "HTTP_BACKOFF_FACTOR", 1.0, minimo=0.0),
         log_level=_leer_nivel_de_log(entorno, "LOG_LEVEL", "INFO"),
         log_path=_leer_ruta(entorno, "LOG_PATH", "logs/monitor_dolar.log"),
+        agente_modelo=_leer_texto(entorno, "AGENTE_MODELO", "claude-opus-5-6"),
     )
 
 
