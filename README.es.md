@@ -16,6 +16,7 @@ Está pensado como un pipeline de datos chico pero completo: configuración exte
 4. Mantiene un histórico diario desde 2011, tomado de [ArgentinaDatos](https://api.argentinadatos.com/v1/cotizaciones/dolares). Si el programa estuvo un tiempo sin correr, la próxima ejecución completa los días que falten.
 5. Registra todo en un log que rota por tamaño. Si algo falla, reintenta; si igual no se puede, lo deja registrado y termina con un código de error.
 6. En Docker, se ejecuta de lunes a viernes, cada hora de 10 a 18 (hora argentina).
+7. De forma opcional, [un agente](#preguntarle-al-agente) responde preguntas en lenguaje natural sobre los datos guardados.
 
 ```mermaid
 flowchart LR
@@ -41,6 +42,9 @@ monitor-dolar/
 │   ├── http_client.py     # sesión HTTP con timeout y reintentos
 │   ├── db.py              # esquema e inserción en SQLite
 │   ├── historico.py       # mantiene al día el histórico diario
+│   ├── agente/            # responde preguntas sobre el histórico
+│   │   ├── bucle.py       # la ida y vuelta entre el modelo y las herramientas
+│   │   └── herramientas.py  # lo que el modelo puede pedir
 │   └── fuentes/
 │       ├── modelo.py      # formatos comunes: Cotizacion y CotizacionDiaria
 │       ├── dolarapi.py    # DolarApi → Cotizacion
@@ -52,6 +56,7 @@ monitor-dolar/
 ├── crontab                # programación que usa supercronic
 ├── .env.example           # plantilla de configuración
 ├── requirements.txt       # dependencias de ejecución
+├── requirements-agente.txt  # + las del agente
 └── requirements-dev.txt   # + pytest
 ```
 
@@ -98,6 +103,61 @@ Para programarlo sin Docker alcanza con el cron del sistema o el Programador de 
 | `1` | Falló alguna fuente, o hubo un error inesperado (queda en el log con su traceback) |
 | `2` | Configuración inválida; no se llegó a consultar nada |
 
+## Preguntarle al agente
+
+Un agente opcional responde preguntas en lenguaje natural sobre el histórico guardado, usando [Claude](https://platform.claude.com/docs/en/home). Necesita una clave de la API de Anthropic, que es paga; el pipeline funciona sin ella.
+
+```bash
+pip install -r requirements-agente.txt    # ya viene incluido en requirements-dev.txt
+# completar ANTHROPIC_API_KEY en .env y correr el pipeline al menos una vez
+python -m monitor_dolar.agente "tu pregunta"
+```
+
+Por ejemplo:
+
+```console
+$ python -m monitor_dolar.agente "¿Qué diferencia había entre el blue y el oficial el 10 de enero de 2024?"
+  [Herramienta consultar_cotizaciones {"tipo": "blue", "desde": "2024-01-10", "hasta": "2024-01-10"}]
+  [Herramienta consultar_cotizaciones {"tipo": "oficial", "desde": "2024-01-10", "hasta": "2024-01-10"}]
+El 10 de enero de 2024, el blue estaba $315,50 por encima del oficial a la venta, una brecha de alrededor del 37,8%.
+[...]
+(2 pasos, 2255 tokens de entrada, 390 de salida)
+```
+
+**Cómo funciona.** El modelo nunca toca la base: solo puede pedir una de las herramientas de abajo.
+
+```mermaid
+flowchart LR
+    pregunta["pregunta"] --> modelo["Claude"]
+    modelo -- "pide una herramienta" --> programa["programa<br/>valida y la corre"]
+    programa -- "SQL fijo,<br/>solo lectura" --> base[("SQLite")]
+    programa -- "resultado" --> modelo
+    modelo -- "ya tiene lo que necesita" --> respuesta["respuesta"]
+```
+
+| Herramienta | Qué devuelve |
+|---|---|
+| `consultar_cotizaciones` | Los precios diarios de un tipo de dólar entre dos fechas (hasta 92 días) |
+| `buscar_ultima_fecha` | La última fecha en que un precio estuvo por debajo o por encima de un valor |
+
+- **No puede cambiar los datos.** La base se abre en modo de solo lectura y el SQL está escrito en el código. El modelo solo elige el tipo de dólar, las fechas y los valores, que se validan antes de usarse.
+- **No puede quedarse dando vueltas.** Hay un límite de 8 llamadas al modelo por pregunta.
+- **Puede corregir sus errores.** Si pide algo inválido, recibe el error y puede corregir el pedido.
+- **Dice qué tan actualizados están los datos.** Cada resultado incluye la última fecha disponible.
+
+### Una falla y su arreglo
+
+*"¿Cuándo fue la última vez que el dólar MEP estuvo por debajo de 1200 pesos?"* tuvo la respuesta correcta, pero costó 11 veces más que una pregunta simple. La única herramienta devolvía los precios día por día, y el modelo tenía que leer un año y medio de precios para encontrar una fecha. Al agregar `buscar_ultima_fecha`, la búsqueda pasó a SQL:
+
+| | Antes | Después |
+|---|---|---|
+| Consultas a la base | 7 | 2 |
+| Tokens de entrada | 39.973 | 4.710 |
+| Costo (Claude Opus 5.6) | US$ 0,19 | US$ 0,03 |
+| Respuesta | Correcta | Correcta |
+
+Es una sola corrida de una sola pregunta de cada lado. El próximo paso es un conjunto de preguntas con respuesta conocida, para medir los cambios de forma más confiable.
+
 ## Configuración
 
 Se configura con variables de entorno o con un archivo `.env` (ver [`.env.example`](.env.example)). Si una variable existe en los dos lugares, gana la variable de entorno: así Docker o cron pueden cambiar un valor sin editar el archivo.
@@ -112,6 +172,8 @@ Se configura con variables de entorno o con un archivo `.env` (ver [`.env.exampl
 | `HTTP_BACKOFF_FACTOR` | `1` | Factor de espera entre reintentos (0 s, 2 s, 4 s…). Respeta `Retry-After` hasta 60 s. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` o `CRITICAL`. |
 | `LOG_PATH` | `logs/monitor_dolar.log` | Archivo de log. Rota al llegar a 1 MB y conserva 5 anteriores. |
+| `ANTHROPIC_API_KEY` | | Clave de la API de Claude. Solo la usa el agente. |
+| `AGENTE_MODELO` | `claude-opus-5-6` | Modelo de Claude que usa el agente. |
 
 Si un valor es inválido, el programa no arranca y el mensaje indica qué variable corregir.
 
@@ -195,6 +257,7 @@ Los tests no dependen de la red ni de la base o el `.env` reales:
 - **Cliente HTTP:** se prueba contra un servidor HTTP local levantado en el propio test, para verificar que los reintentos ocurren de verdad (los hace urllib3, por debajo de `requests`, así que un mock de `requests` los saltearía).
 - **DolarApi y ArgentinaDatos:** usan extractos de respuestas reales, más elementos rotos de distintas formas.
 - **SQLite y punto de entrada:** usan bases y logs temporales, y fuentes falsas.
+- **Agente:** usa la librería real de Anthropic contra una API simulada, así que los tests no cuestan nada y también revisan lo que se envía.
 
 GitHub Actions los corre en cada pull request y en cada cambio a `main`, con Python 3.11 y 3.12.
 
@@ -208,7 +271,8 @@ GitHub Actions los corre en cada pull request y en cada cambio a `main`, con Pyt
 - **Reintentos solo donde sirven.** Errores de red, 429 y 5xx, con backoff exponencial y respetando `Retry-After` hasta 60 segundos. Si una API pide esperar más, el pedido falla y se vuelve a intentar en la próxima ejecución. Un 404 o un 400 no se reintentan. Siempre con timeout.
 - **Fechas en UTC y en texto ISO.** SQLite no tiene tipo fecha; con un formato fijo, ordenar el texto equivale a ordenar las fechas.
 - **Precios como `float`.** `Decimal` sería más exacto para dinero, pero SQLite no lo soporta nativamente y acá solo se registran cotizaciones de dos decimales, sin cálculos acumulativos.
-- **Pocas dependencias.** `requests` y `python-dotenv`; el resto es biblioteca estándar (`sqlite3`, `logging`, `dataclasses`).
+- **El bucle del agente está escrito a mano.** La librería de Anthropic puede hacerlo sola, pero escribirlo permite frenarlo en el medio, por ejemplo para pedirle aprobación a una persona.
+- **Pocas dependencias.** `requests` y `python-dotenv`, más `anthropic` solo para el agente; el resto es biblioteca estándar (`sqlite3`, `logging`, `dataclasses`).
 - **Docker.**
   - Imagen `python:3.12-slim` que corre como usuario sin privilegios.
   - `.dockerignore` como lista de permitidos, para que un `.env` o un archivo con secretos nunca entre a la imagen.
@@ -218,10 +282,13 @@ GitHub Actions los corre en cada pull request y en cada cambio a `main`, con Pyt
 
 - La imagen descarga el binario de supercronic para **amd64**. En servidores ARM (por ejemplo, AWS Graviton o Apple Silicon) hay que cambiar la URL y el checksum en el `Dockerfile`.
 - SQLite alcanza para un solo proceso que escribe cada hora. Para varios escritores concurrentes o mucho volumen, convendría una base cliente-servidor como PostgreSQL.
-- **El histórico contiene un error de la fuente.** El `mayorista` queda en 366,45 desde la devaluación de diciembre de 2023 hasta el 10/01/2024, mientras el oficial ya superaba los 800. Los datos se guardan como se publican, así que un gráfico de ese período muestra un salto falso.
+- **El histórico contiene errores de la fuente: precios que quedan clavados durante semanas.** El `mayorista` queda en 366,45 desde la devaluación de diciembre de 2023 hasta el 10/01/2024, mientras el oficial ya superaba los 800, y se vuelve a clavar durante 50 y 71 días en 2024. El `cripto` no cambia durante 47 días entre octubre y noviembre de 2025, ni el `bolsa` durante 16 días en diciembre de 2025. Los datos se guardan como se publican, y por ahora nada los marca.
+- El agente solo conoce el histórico diario, no los valores del momento, y no recuerda las preguntas anteriores.
 
 ## Próximos pasos
 
+- **Evaluar al agente** con un conjunto de preguntas con respuesta conocida, midiendo aciertos y costo, y usarlo para comparar modelos.
+- **Detectar los precios clavados** y marcarlos como dudosos, para que el agente pueda avisar.
 - **Resumen diario con un modelo de lenguaje.** Un paso opcional que tome las cotizaciones del día y genere un resumen en lenguaje natural: variaciones, brecha entre tipos y hechos destacados.
 - **Dashboard en Grafana** con la evolución de cada tipo de cambio.
 
@@ -229,10 +296,10 @@ GitHub Actions los corre en cada pull request y en cada cambio a `main`, con Pyt
 
 Este proyecto lo desarrollé con [Claude Code](https://claude.com/claude-code) como asistente de programación, con una forma de trabajo definida de antemano:
 
-- **Yo definí el alcance y el orden.** El agente propuso la estructura y cada paso, pero no avanzaba sin mi aprobación.
-- **Cada decisión venía explicada.** Antes de implementar, el agente presentaba las alternativas y sus costos (por ejemplo, `float` frente a `Decimal`, o supercronic frente a cron). Pedí explicaciones de todo lo que no entendía, incluido el Dockerfile línea por línea.
+- **Yo definí el alcance y el orden.** Claude Code propuso la estructura y cada paso, pero no avanzaba sin mi aprobación.
+- **Cada decisión venía explicada.** Antes de implementar, presentaba las alternativas y sus costos (por ejemplo, `float` frente a `Decimal`, o supercronic frente a cron). Pedí explicaciones de todo lo que no entendía, incluido el Dockerfile línea por línea.
 - **Todo se verificó contra la realidad.** El cliente HTTP se probó contra la API real y contra un servidor local, la imagen se construyó y se ejecutó, y las consultas SQL de este README se corrieron sobre datos reales.
-- **Historial trazable.** Commits organizados por paso, y pull requests a partir de la etapa de Docker. Los commits llevan la coautoría del agente.
+- **Historial trazable.** Commits organizados por paso, y pull requests a partir de la etapa de Docker. Los commits llevan la coautoría de Claude.
 
 ## Licencia
 
