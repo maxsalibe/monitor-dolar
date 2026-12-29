@@ -1,0 +1,3 @@
+# Dependencias del agente. Van aparte: el pipeline y la imagen Docker no las necesitan.
+-r requirements.txt
+anthropic>=2.25,<3

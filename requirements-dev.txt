@@ -1,3 +1,4 @@
 # Dependencias para desarrollo y tests. Incluye las de ejecución.
 -r requirements.txt
+-r requirements-agente.txt
 pytest>=8.0,<9
